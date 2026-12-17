@@ -68,7 +68,7 @@ function verifySecret(secret, stored) {
 }
 
 // ---------- حفظ البيانات في ملف محلي + ترحيل آمن للبيانات القديمة ----------
-let db = { accounts: {}, sessions: {}, rooms: {}, videos: {}, messages: [], calls: [], invites: [] };
+let db = { accounts: {}, sessions: {}, rooms: {}, videos: {}, messages: [], calls: [], invites: [], signals: [] };
 try {
   if (fs.existsSync(DATA_FILE)) db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
 } catch (e) { console.error('تعذر قراءة ملف البيانات، نبدأ من جديد:', e.message); }
@@ -78,6 +78,7 @@ db.rooms = db.rooms || {};
 db.videos = db.videos || {};
 db.messages = Array.isArray(db.messages) ? db.messages : [];
 db.calls = Array.isArray(db.calls) ? db.calls : [];
+db.signals = Array.isArray(db.signals) ? db.signals : [];
 db.invites = Array.isArray(db.invites) ? db.invites : [];
 
 function saveDb() {
@@ -337,6 +338,11 @@ function publicUser(account, viewer) {
     hideAge: !!account.hideAge,
     visibleInSearch: account.visibleInSearch !== false,
     createdAt: account.createdAt,
+    friendCount: (account.friends || []).length,
+    followerCount: (account.friendRequestsIn || []).length + (account.friends || []).length,
+    followingCount: (account.friendRequestsOut || []).length + (account.friends || []).length,
+    postCount: Object.values(db.videos).filter(v => v.ownerId === account.id && v.privacy === 'public').length,
+    roomCount: Object.values(db.rooms).filter(r => r.ownerId === account.id || (r.members || []).includes(account.id)).length,
     isSelf,
     isFriend: !!(viewer && !isSelf && (viewer.friends || []).includes(account.id)),
     friendRequestSent: !!(viewer && !isSelf && (viewer.friendRequestsOut || []).includes(account.id)),
@@ -1122,7 +1128,7 @@ function handleListConversations(req, res) {
 
 
 // ---------- إشارات الاتصال الخاص (رنين/قبول/رفض/إنهاء) ----------
-// ملاحظة: هذه إشارات فقط؛ سماع الصوت المباشر بين الجوالين يحتاج WebRTC لاحقاً.
+// الرنين/القبول هنا، والصوت المباشر WebRTC وإشاراته تحت (SDP/ICE عبر الخادم).
 const CALL_RING_TTL_MS = 60 * 1000;
 function pruneCalls() {
   const now = Date.now();
@@ -1220,6 +1226,118 @@ async function handleCallAction(req, res, callId, action) {
   return sendJson(res, 200, { ok: true, call: callView(call, me) });
 }
 
+
+
+// ---------- قوائم البروفايل: أصدقاء/متابِعون/غرف/منشورات ----------
+function socialView(account, viewer) {
+  ensureRequestFields(account);
+  const friends = (account.friends || []).map(id => accountById(id)).filter(Boolean)
+    .map(a => publicUser(a, viewer));
+  const followers = [...new Set([...(account.friendRequestsIn || []), ...(account.friends || [])])]
+    .map(id => accountById(id)).filter(Boolean).map(a => publicUser(a, viewer));
+  const following = [...new Set([...(account.friendRequestsOut || []), ...(account.friends || [])])]
+    .map(id => accountById(id)).filter(Boolean).map(a => publicUser(a, viewer));
+  const rooms = Object.values(db.rooms)
+    .filter(r => r.ownerId === account.id || (r.members || []).includes(account.id))
+    .map(r => roomView(r, viewer));
+  const posts = Object.values(db.videos)
+    .filter(v => v.ownerId === account.id && canSeeVideo(v, viewer))
+    .sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    .map(v => videoView(v, viewer));
+  return { friends, followers, following, rooms, posts,
+    counts: { friends: friends.length, followers: followers.length,
+      following: following.length, rooms: rooms.length, posts: posts.length } };
+}
+function handleUserSocial(req, res, userId) {
+  const viewer = requireAuth(req, res);
+  if (!viewer) return;
+  const account = accountById(userId);
+  if (!account) return fail(res, 404, 'الشخص غير موجود');
+  const isFriend = (viewer.friends || []).includes(account.id);
+  if (account.visibleInSearch === false && viewer.id !== account.id && !isFriend) {
+    return fail(res, 404, 'الشخص غير موجود');
+  }
+  return sendJson(res, 200, { ok: true, user: publicUser(account, viewer),
+    ...socialView(account, viewer) });
+}
+
+// ---------- إشارات WebRTC (SDP/ICE) للاتصال الخاص والغرف ----------
+// الصوت نفسه يروح مباشرة بين الجوالين (P2P)؛ الخادم يمرر الإشارات بس.
+let signalSeq = db.signals.reduce((m, x) => Math.max(m, x.seq || 0), 0);
+function pruneSignals() {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  db.signals = db.signals.filter(x => Date.parse(x.createdAt) > cutoff).slice(-2000);
+}
+function pushSignal(scope, scopeId, fromUserId, toUserId, body) {
+  const type = String(body.type || '').trim();
+  if (!['offer','answer','ice','bye'].includes(type)) return { error: 'نوع إشارة غير صحيح' };
+  const data = body.data === undefined ? '' : String(body.data);
+  if (data.length > 60000) return { error: 'الإشارة كبيرة زيادة' };
+  pruneSignals();
+  const sig = { seq: ++signalSeq, id: newId('s'), scope, scopeId,
+    fromUserId, toUserId: toUserId || null, type, data, createdAt: nowIso() };
+  db.signals.push(sig);
+  saveDb();
+  return { signal: { seq: sig.seq, fromUserId, type, createdAt: sig.createdAt } };
+}
+function listSignals(scope, scopeId, meId, after) {
+  pruneSignals();
+  return db.signals
+    .filter(x => x.scope === scope && x.scopeId === scopeId && x.seq > after
+      && x.fromUserId !== meId && (!x.toUserId || x.toUserId === meId))
+    .map(x => ({ seq: x.seq, fromUserId: x.fromUserId, type: x.type,
+      data: x.data, createdAt: x.createdAt }));
+}
+async function handleCallSignal(req, res, callId) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const call = findParticipantCall(me, callId);
+  if (!call) return fail(res, 404, 'الاتصال غير موجود');
+  if (!['ringing','accepted'].includes(call.status)) return fail(res, 409, 'الاتصال انتهى');
+  const body = await readJsonBody(req);
+  const otherId = call.callerId === me.id ? call.calleeId : call.callerId;
+  const out = pushSignal('call', callId, me.id, otherId, body);
+  if (out.error) return fail(res, 400, out.error);
+  return sendJson(res, 201, { ok: true, signal: out.signal });
+}
+function handleCallSignals(req, res, callId, url) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const call = findParticipantCall(me, callId);
+  if (!call) return fail(res, 404, 'الاتصال غير موجود');
+  const after = parseInt(url.searchParams.get('after') || '0', 10) || 0;
+  const signals = listSignals('call', callId, me.id, after);
+  return sendJson(res, 200, { ok: true, signals,
+    lastSeq: signals.length ? signals[signals.length-1].seq : after,
+    call: callView(call, me) });
+}
+async function handleRoomSignal(req, res, roomId) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const room = db.rooms[roomId];
+  if (!room) return fail(res, 404, 'الغرفة غير موجودة');
+  if (!(room.members || []).includes(me.id)) return fail(res, 403, 'لازم تدخل الغرفة أولاً');
+  const body = await readJsonBody(req);
+  const toUserId = String(body.toUserId || '').trim();
+  if (!toUserId || !(room.members || []).includes(toUserId)) {
+    return fail(res, 400, 'الشخص مو موجود في الغرفة');
+  }
+  const out = pushSignal('room', roomId, me.id, toUserId, body);
+  if (out.error) return fail(res, 400, out.error);
+  return sendJson(res, 201, { ok: true, signal: out.signal });
+}
+function handleRoomSignals(req, res, roomId, url) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const room = db.rooms[roomId];
+  if (!room) return fail(res, 404, 'الغرفة غير موجودة');
+  if (!(room.members || []).includes(me.id)) return fail(res, 403, 'لازم تدخل الغرفة أولاً');
+  const after = parseInt(url.searchParams.get('after') || '0', 10) || 0;
+  const signals = listSignals('room', roomId, me.id, after);
+  return sendJson(res, 200, { ok: true, signals,
+    lastSeq: signals.length ? signals[signals.length-1].seq : after,
+    room: roomView(room, me) });
+}
 
 // ---------- دعوات الغرف + الإشعارات المجمعة ----------
 function inviteView(inv, viewer) {
@@ -1320,7 +1438,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'OPTIONS') return sendJson(res, 200, { ok: true });
     if (method === 'GET' && (p === '/' || p === '/api/health')) {
       return sendJson(res, 200, {
-        ok: true, status: 'ok', name: 'No Name server', version: 3,
+        ok: true, status: 'ok', name: 'No Name server', version: 4,
         time: nowIso(), smtp: smtpReady ? 'مضبوط' : 'وضع تطوير (بدون إرسال بريد)'
       });
     }
@@ -1338,6 +1456,9 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && p === '/api/users/search') return handleSearchUsers(req, res, url);
     if (method === 'GET' && (p === '/api/users/suggested' || p === '/api/users')) {
       return handleSuggestedUsers(req, res, url);
+    }
+    if (method === 'GET' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'users' && seg[3] === 'social') {
+      return handleUserSocial(req, res, seg[2]);
     }
     if (method === 'GET' && seg.length === 3 && seg[0] === 'api' && seg[1] === 'users') {
       return handleGetUser(req, res, seg[2]);
@@ -1398,6 +1519,18 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'calls' &&
         ['accept','reject','end'].includes(seg[3])) {
       return await handleCallAction(req, res, seg[2], seg[3]);
+    }
+    if (method === 'POST' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'calls' && seg[3] === 'signal') {
+      return await handleCallSignal(req, res, seg[2]);
+    }
+    if (method === 'GET' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'calls' && seg[3] === 'signals') {
+      return handleCallSignals(req, res, seg[2], url);
+    }
+    if (method === 'POST' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'rooms' && seg[3] === 'signal') {
+      return await handleRoomSignal(req, res, seg[2]);
+    }
+    if (method === 'GET' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'rooms' && seg[3] === 'signals') {
+      return handleRoomSignals(req, res, seg[2], url);
     }
 
 
