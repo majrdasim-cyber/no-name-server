@@ -68,7 +68,7 @@ function verifySecret(secret, stored) {
 }
 
 // ---------- حفظ البيانات في ملف محلي + ترحيل آمن للبيانات القديمة ----------
-let db = { accounts: {}, sessions: {}, rooms: {}, videos: {}, messages: [], calls: [], invites: [], signals: [] };
+let db = { accounts: {}, sessions: {}, rooms: {}, videos: {}, stories: {}, messages: [], calls: [], invites: [], signals: [] };
 try {
   if (fs.existsSync(DATA_FILE)) db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
 } catch (e) { console.error('تعذر قراءة ملف البيانات، نبدأ من جديد:', e.message); }
@@ -80,6 +80,7 @@ db.messages = Array.isArray(db.messages) ? db.messages : [];
 db.calls = Array.isArray(db.calls) ? db.calls : [];
 db.signals = Array.isArray(db.signals) ? db.signals : [];
 db.invites = Array.isArray(db.invites) ? db.invites : [];
+db.stories = (db.stories && typeof db.stories === 'object' && !Array.isArray(db.stories)) ? db.stories : {};
 
 function saveDb() {
   fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
@@ -301,6 +302,7 @@ function createSession(account) {
     expiresAt: Date.now() + SESSION_TTL_MS
   };
   account.lastLoginAt = nowIso();
+  account.lastSeenAt = nowIso();
   saveDb();
   return token;
 }
@@ -316,16 +318,39 @@ function accountFromRequest(req) {
 function requireAuth(req, res) {
   const account = accountFromRequest(req);
   if (!account) { fail(res, 401, 'سجّل دخولك أولاً (توكن الجلسة ناقص أو منتهي)'); return null; }
+  touchPresence(account); // أي طلب موثّق = نشاط، فيصير «متصل» صدقاً
   return account;
 }
 
 // ---------- أشكال البيانات اللي ترجع للعميل ----------
+const ONLINE_WINDOW_MS = 2 * 60 * 1000; // متصل إذا آخر نشاط قبل دقيقتين
+let lastPresenceSave = 0;
+function touchPresence(account) {
+  if (!account) return;
+  account.lastSeenAt = nowIso();
+  const now = Date.now();
+  if (now - lastPresenceSave > 30000) { // حفظ متباعد عشان ما نضغط القرص
+    lastPresenceSave = now;
+    try { saveDb(); } catch (_) {}
+  }
+}
+function isOnline(account) {
+  const t = Date.parse(account && account.lastSeenAt || '');
+  return !!t && (Date.now() - t) < ONLINE_WINDOW_MS;
+}
+function effectiveStatus(account) {
+  const manual = String(account.status || '').trim();
+  if (!isOnline(account)) return 'غير متصل';
+  if (!manual || manual === 'offline' || manual === 'online' || manual === 'غير متصل') return 'متصل';
+  return manual; // مشغول / لا تزعج / يلعب الآن تبقى كما اختارها وهو متصل
+}
 function miniUser(account) {
   if (!account) return null;
   return {
     id: account.id, displayName: account.displayName, name: account.displayName,
     photo: account.photo || '', avatar: account.photo || '', avatarUrl: account.photo || '',
-    game: account.game || '', status: account.status || ''
+    game: account.game || '', status: effectiveStatus(account),
+    online: isOnline(account), lastSeenAt: account.lastSeenAt || null
   };
 }
 function publicUser(account, viewer) {
@@ -406,10 +431,14 @@ function roomView(room, viewer) {
   };
 }
 function messageView(m) {
-  return {
+  const view = {
     id: m.id, fromUserId: m.fromUserId, toUserId: m.toUserId,
-    text: m.text, createdAt: m.createdAt, readAt: m.readAt || null
+    text: m.text, type: m.type || 'text',
+    durationMs: m.durationMs || 0,
+    createdAt: m.createdAt, readAt: m.readAt || null
   };
+  if (view.type === 'voice') view.fileUrl = '/api/messages/voice/' + m.id + '/file';
+  return view;
 }
 function matchesQuery(q, values) {
   if (!q) return true;
@@ -1069,6 +1098,154 @@ function handleDeleteVideo(req, res, videoId) {
   return sendJson(res, 200, { ok: true, deletedId: videoId });
 }
 
+// ---------- حالات 24 ساعة (قصص) ----------
+const STORY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_STORY_PHOTO_BYTES = 8 * 1024 * 1024;
+const STORY_PHOTO_EXTS = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
+function pruneStories() {
+  let changed = false;
+  const now = Date.now();
+  for (const st of Object.values(db.stories)) {
+    if (now - Date.parse(st.createdAt || 0) > STORY_TTL_MS) {
+      if (st.fileName) fs.unlink(path.join(UPLOADS_DIR, path.basename(st.fileName)), () => {});
+      delete db.stories[st.id];
+      changed = true;
+    }
+  }
+  if (changed) { try { saveDb(); } catch (_) {} }
+}
+function storyView(st, viewer) {
+  const owner = accountById(st.ownerId);
+  return {
+    id: st.id, ownerId: st.ownerId, owner: miniUser(owner),
+    ownerName: owner ? owner.displayName : '',
+    type: st.type, text: st.text || '',
+    fileUrl: st.fileName ? '/api/stories/' + st.id + '/file' : '',
+    contentType: st.contentType || '', size: st.size || 0,
+    isMine: !!(viewer && viewer.id === st.ownerId),
+    createdAt: st.createdAt,
+    expiresAt: new Date(Date.parse(st.createdAt) + STORY_TTL_MS).toISOString()
+  };
+}
+function canSeeStory(st, viewer) {
+  if (!viewer) return false;
+  if (viewer.id === st.ownerId) return true;
+  const owner = accountById(st.ownerId);
+  if (!owner) return false;
+  if (owner.visibleInSearch === false && !(viewer.friends || []).includes(owner.id)) return false;
+  return true;
+}
+async function handleCreateStory(req, res, url) {
+  const me = requireAuth(req, res);
+  if (!me) { req.resume(); return; }
+  pruneStories();
+  const type = cleanText(url.searchParams.get('type') || req.headers['x-story-type'] || 'text', 20).toLowerCase();
+  if (type === 'text') {
+    const body = await readJsonBody(req);
+    const text = cleanText(body.text, 500);
+    if (!text) return fail(res, 400, 'اكتب حالتك أولاً');
+    const st = { id: newId('s'), ownerId: me.id, type: 'text', text, fileName: '', contentType: '', size: 0, createdAt: nowIso() };
+    db.stories[st.id] = st;
+    saveDb();
+    return sendJson(res, 201, { ok: true, story: storyView(st, me) });
+  }
+  if (!['photo', 'video'].includes(type)) { req.resume(); return fail(res, 400, 'نوع الحالة لازم يكون text أو photo أو video'); }
+  const maxBytes = type === 'photo' ? MAX_STORY_PHOTO_BYTES : MAX_VIDEO_BYTES;
+  const declared = parseInt(req.headers['content-length'] || '0', 10);
+  if (declared > maxBytes) { req.resume(); return fail(res, 413, type === 'photo' ? 'الصورة أكبر من 8MB' : 'الفيديو أكبر من 20MB'); }
+  const fileNameHeader = decodeHeaderValue(req.headers['x-file-name'] || url.searchParams.get('fileName') || '');
+  const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  let ext = path.extname(path.basename(fileNameHeader)).toLowerCase();
+  const allowed = type === 'photo' ? STORY_PHOTO_EXTS : VIDEO_EXTS;
+  if (ext && !allowed[ext]) { req.resume(); return fail(res, 415, 'صيغة الملف غير مدعومة للحالة'); }
+  if (!ext) ext = Object.keys(allowed).find(e => allowed[e] === contentType) || (type === 'photo' ? '.jpg' : '.mp4');
+  const caption = cleanText(decodeHeaderValue(req.headers['x-story-text'] || '') || url.searchParams.get('text') || '', 500);
+  const storyId = newId('s');
+  const storedName = storyId + ext;
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  const filePath = path.join(UPLOADS_DIR, storedName);
+  const out = fs.createWriteStream(filePath);
+  let size = 0, rejected = false;
+  req.on('data', chunk => {
+    if (rejected) return;
+    size += chunk.length;
+    if (size > maxBytes) {
+      rejected = true; out.destroy(); fs.unlink(filePath, () => {});
+      fail(res, 413, 'الملف كبير زيادة'); req.resume(); return;
+    }
+    if (!out.write(chunk)) { req.pause(); out.once('drain', () => req.resume()); }
+  });
+  req.on('end', () => {
+    if (rejected) return;
+    out.end(() => {
+      if (size === 0) { fs.unlink(filePath, () => {}); return fail(res, 400, 'الملف فاضي'); }
+      const st = { id: storyId, ownerId: me.id, type, text: caption, fileName: storedName,
+        contentType: allowed[ext] || contentType, size, createdAt: nowIso() };
+      db.stories[st.id] = st;
+      try { saveDb(); } catch (e) {
+        delete db.stories[st.id]; fs.unlink(filePath, () => {});
+        return fail(res, 500, 'ما قدرنا نحفظ الحالة، حاول مرة ثانية');
+      }
+      return sendJson(res, 201, { ok: true, story: storyView(st, me) });
+    });
+  });
+  req.on('error', () => { out.destroy(); fs.unlink(filePath, () => {}); if (!res.headersSent) fail(res, 400, 'انقطع الرفع، حاول مرة ثانية'); });
+  out.on('error', () => { if (!res.headersSent) fail(res, 500, 'ما قدرنا نحفظ الحالة، حاول مرة ثانية'); });
+}
+function handleListStories(req, res) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  pruneStories();
+  const stories = Object.values(db.stories)
+    .filter(st => canSeeStory(st, me))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    .map(st => storyView(st, me));
+  return sendJson(res, 200, { ok: true, stories });
+}
+function accountFromTokenParam(url) {
+  const token = cleanText(url.searchParams.get('token'), 200);
+  if (!token) return null;
+  const session = db.sessions[sha256(token)];
+  if (!session || Date.now() > session.expiresAt) return null;
+  return accountById(session.userId) || null;
+}
+function handleStoryFile(req, res, storyId, url) {
+  const viewer = accountFromRequest(req) || accountFromTokenParam(url);
+  const st = db.stories[storyId];
+  if (!st) return fail(res, 404, 'الحالة غير موجودة أو انتهت');
+  if (!canSeeStory(st, viewer)) return fail(res, viewer ? 403 : 401, 'ما تقدر تشوف هذه الحالة');
+  const filePath = path.join(UPLOADS_DIR, path.basename(st.fileName || ''));
+  let stat;
+  try { stat = fs.statSync(filePath); } catch (_) { return fail(res, 404, 'ملف الحالة غير موجود'); }
+  const total = stat.size;
+  const headers = { 'Content-Type': st.contentType || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Content-Disposition': 'inline', ...CORS_HEADERS };
+  const range = req.headers.range;
+  const match = range && /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+  if (match && (match[1] !== '' || match[2] !== '')) {
+    let start, end;
+    if (match[1] === '') { const suffix = parseInt(match[2], 10); start = Math.max(total - suffix, 0); end = total - 1; }
+    else { start = parseInt(match[1], 10); end = match[2] === '' ? total - 1 : Math.min(parseInt(match[2], 10), total - 1); }
+    if (start > end || start >= total) { res.writeHead(416, { 'Content-Range': 'bytes */' + total, ...CORS_HEADERS }); return res.end(); }
+    res.writeHead(206, { ...headers, 'Content-Range': 'bytes ' + start + '-' + end + '/' + total, 'Content-Length': end - start + 1 });
+    if (req.method === 'HEAD') return res.end();
+    return fs.createReadStream(filePath, { start, end }).pipe(res);
+  }
+  res.writeHead(200, { ...headers, 'Content-Length': total });
+  if (req.method === 'HEAD') return res.end();
+  return fs.createReadStream(filePath).pipe(res);
+}
+function handleDeleteStory(req, res, storyId) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const st = db.stories[storyId];
+  if (!st) return fail(res, 404, 'الحالة غير موجودة');
+  if (st.ownerId !== me.id) return fail(res, 403, 'صاحب الحالة بس يقدر يحذفها');
+  delete db.stories[storyId];
+  saveDb();
+  if (st.fileName) fs.unlink(path.join(UPLOADS_DIR, path.basename(st.fileName)), () => {});
+  return sendJson(res, 200, { ok: true, deletedId: storyId });
+}
+
 // ---------- الرسائل الخاصة ----------
 async function handleSendMessage(req, res) {
   const me = requireAuth(req, res);
@@ -1126,6 +1303,78 @@ function handleListConversations(req, res) {
   return sendJson(res, 200, { ok: true, conversations });
 }
 
+
+// رسالة صوتية خاصة: الرفع raw body، والتنزيل للمرسل والمستلم فقط
+const MAX_VOICE_BYTES = 5 * 1024 * 1024;
+function handleUploadVoiceMessage(req, res, url) {
+  const me = requireAuth(req, res);
+  if (!me) { req.resume(); return; }
+  const toUserId = String(url.searchParams.get('toUserId') || '').trim();
+  const durationMs = Math.max(0, Math.min(600000,
+    parseInt(url.searchParams.get('durationMs') || '0', 10) || 0));
+  const other = accountById(toUserId);
+  if (!other) { req.resume(); return fail(res, 404, 'الشخص غير موجود'); }
+  if (other.id === me.id) { req.resume(); return fail(res, 400, 'ما تقدر ترسل لنفسك'); }
+  const declared = parseInt(req.headers['content-length'] || '0', 10);
+  if (declared > MAX_VOICE_BYTES) { req.resume(); return fail(res, 413, 'الرسالة الصوتية أكبر من 5MB'); }
+  const id = newId('m');
+  const storedName = 'voice-' + id + '.m4a';
+  const filePath = path.join(UPLOADS_DIR, storedName);
+  const out = fs.createWriteStream(filePath);
+  let size = 0, rejected = false;
+  req.on('data', chunk => {
+    if (rejected) return;
+    size += chunk.length;
+    if (size > MAX_VOICE_BYTES) {
+      rejected = true; out.destroy(); fs.unlink(filePath, () => {});
+      fail(res, 413, 'الرسالة الصوتية أكبر من 5MB'); req.resume(); return;
+    }
+    if (!out.write(chunk)) { req.pause(); out.once('drain', () => req.resume()); }
+  });
+  req.on('end', () => {
+    if (rejected) return;
+    out.end(() => {
+      if (size === 0) { fs.unlink(filePath, () => {}); return fail(res, 400, 'ملف الصوت فاضي'); }
+      const message = {
+        id, fromUserId: me.id, toUserId: other.id,
+        text: '🎙️ رسالة صوتية', type: 'voice', durationMs,
+        fileName: storedName, contentType: 'audio/mp4',
+        createdAt: nowIso(), readAt: null
+      };
+      db.messages.push(message);
+      try { saveDb(); } catch (e) {
+        db.messages = db.messages.filter(m => m.id !== id);
+        fs.unlink(filePath, () => {});
+        return fail(res, 500, 'ما قدرنا نحفظ الرسالة الصوتية، حاول مرة ثانية');
+      }
+      return sendJson(res, 201, { ok: true, message: messageView(message) });
+    });
+  });
+  req.on('error', () => {
+    out.destroy(); fs.unlink(filePath, () => {});
+    if (!res.headersSent) fail(res, 400, 'انقطع الرفع، حاول مرة ثانية');
+  });
+  out.on('error', () => {
+    if (!res.headersSent) fail(res, 500, 'ما قدرنا نحفظ الرسالة الصوتية');
+  });
+}
+function handleVoiceMessageFile(req, res, messageId) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const m = db.messages.find(x => x.id === messageId && x.type === 'voice');
+  if (!m) return fail(res, 404, 'الرسالة الصوتية غير موجودة');
+  if (m.fromUserId !== me.id && m.toUserId !== me.id)
+    return fail(res, 403, 'هذه الرسالة الصوتية خاصة بطرفي المحادثة');
+  const filePath = path.join(UPLOADS_DIR, path.basename(m.fileName || ''));
+  let stat;
+  try { stat = fs.statSync(filePath); } catch (_) { return fail(res, 404, 'ملف الصوت غير موجود'); }
+  res.writeHead(200, {
+    'Content-Type': m.contentType || 'audio/mp4',
+    'Content-Length': stat.size, 'Accept-Ranges': 'bytes',
+    'Content-Disposition': 'inline', ...CORS_HEADERS
+  });
+  return fs.createReadStream(filePath).pipe(res);
+}
 
 // ---------- إشارات الاتصال الخاص (رنين/قبول/رفض/إنهاء) ----------
 // الرنين/القبول هنا، والصوت المباشر WebRTC وإشاراته تحت (SDP/ICE عبر الخادم).
@@ -1270,7 +1519,7 @@ function pruneSignals() {
 }
 function pushSignal(scope, scopeId, fromUserId, toUserId, body) {
   const type = String(body.type || '').trim();
-  if (!['offer','answer','ice','bye'].includes(type)) return { error: 'نوع إشارة غير صحيح' };
+  if (!['offer','answer','ice','bye','restart','renegotiate','share-on','share-off'].includes(type)) return { error: 'نوع إشارة غير صحيح' };
   const data = body.data === undefined ? '' : String(body.data);
   if (data.length > 60000) return { error: 'الإشارة كبيرة زيادة' };
   pruneSignals();
@@ -1438,7 +1687,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'OPTIONS') return sendJson(res, 200, { ok: true });
     if (method === 'GET' && (p === '/' || p === '/api/health')) {
       return sendJson(res, 200, {
-        ok: true, status: 'ok', name: 'No Name server', version: 4,
+        ok: true, status: 'ok', name: 'No Name server', version: 8,
         time: nowIso(), smtp: smtpReady ? 'مضبوط' : 'وضع تطوير (بدون إرسال بريد)'
       });
     }
@@ -1545,7 +1794,20 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'GET' && p === '/api/notifications') return handleNotifications(req, res);
 
+    // حالات 24 ساعة
+    if (method === 'POST' && p === '/api/stories') return await handleCreateStory(req, res, url);
+    if (method === 'GET' && p === '/api/stories') return handleListStories(req, res);
+    if ((method === 'GET' || method === 'HEAD') && seg.length === 4 && seg[0] === 'api' && seg[1] === 'stories' && seg[3] === 'file') {
+      return handleStoryFile(req, res, seg[2], url);
+    }
+    if (method === 'DELETE' && seg.length === 3 && seg[0] === 'api' && seg[1] === 'stories') {
+      return handleDeleteStory(req, res, seg[2]);
+    }
+
     // رسائل خاصة
+    if (method === 'POST' && p === '/api/messages/voice') return handleUploadVoiceMessage(req, res, url);
+    if (method === 'GET' && seg.length === 5 && seg[0] === 'api' && seg[1] === 'messages' &&
+        seg[2] === 'voice' && seg[4] === 'file') return handleVoiceMessageFile(req, res, seg[3]);
     if (method === 'POST' && p === '/api/messages') return await handleSendMessage(req, res);
     if (method === 'GET' && p === '/api/messages') return handleListConversations(req, res);
     if (method === 'GET' && seg.length === 3 && seg[0] === 'api' && seg[1] === 'messages') {
