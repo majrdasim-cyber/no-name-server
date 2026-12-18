@@ -8,6 +8,7 @@ const tls = require('tls');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 // ---------- الإعدادات من متغيرات البيئة ----------
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -77,10 +78,13 @@ db.sessions = db.sessions || {};
 db.rooms = db.rooms || {};
 db.videos = db.videos || {};
 db.messages = Array.isArray(db.messages) ? db.messages : [];
+const typingAt = new Map(); // 'from>to' -> timestamp (ذاكرة فقط)
 db.calls = Array.isArray(db.calls) ? db.calls : [];
 db.signals = Array.isArray(db.signals) ? db.signals : [];
 db.invites = Array.isArray(db.invites) ? db.invites : [];
 db.stories = (db.stories && typeof db.stories === 'object' && !Array.isArray(db.stories)) ? db.stories : {};
+db.roomMessages = Array.isArray(db.roomMessages) ? db.roomMessages : [];
+db.roomPolls = (db.roomPolls && typeof db.roomPolls === 'object' && !Array.isArray(db.roomPolls)) ? db.roomPolls : {};
 
 function saveDb() {
   fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
@@ -95,6 +99,7 @@ function accountById(id) {
   const wanted = String(id);
   return allAccounts().find(a => a.id === wanted) || null;
 }
+function blockedEither(a,b){ if(!a||!b) return false; return (a.blocked||[]).includes(b.id)||(b.blocked||[]).includes(a.id); }
 function newNumericId() {
   while (true) {
     // أيدي رقمي 8 أرقام فقط، وأوله لا يكون صفراً
@@ -130,6 +135,8 @@ function ensureAccountFields(account, key) {
   if (account.photo === undefined) { account.photo = account.avatarUrl || account.avatar || ''; changed = true; }
   if (account.avatarUrl !== account.photo) { account.avatarUrl = account.photo; changed = true; }
   if (!Array.isArray(account.friends)) { account.friends = []; changed = true; }
+  if (!Array.isArray(account.blocked)) { account.blocked = []; changed = true; }
+  account.blocked = [...new Set(account.blocked.map(String))].filter(f => f !== account.id);
   account.friends = [...new Set(account.friends.map(String))].filter(f => f !== account.id);
   for (const field of ['friendRequestsIn', 'friendRequestsOut']) {
     if (!Array.isArray(account[field])) { account[field] = []; changed = true; }
@@ -154,6 +161,7 @@ function migrateDb() {
     if (!Array.isArray(room.members)) { room.members = []; changed = true; }
     if (room.pinHash === undefined) { room.pinHash = null; changed = true; }
     if (room.game === undefined) { room.game = ''; changed = true; }
+    if (!room.voiceMembers || typeof room.voiceMembers !== 'object' || Array.isArray(room.voiceMembers)) { room.voiceMembers = {}; changed = true; }
   }
   for (const video of Object.values(db.videos)) {
     if (!video.privacy) { video.privacy = video.isPublic === false ? 'private' : 'public'; changed = true; }
@@ -262,10 +270,60 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length'
 };
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store'
+};
 function sendJson(res, status, obj) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS });
-  res.end(JSON.stringify(obj));
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  const accept = String((res.req && res.req.headers['accept-encoding']) || '');
+  if (body.length > 1024 && /\bgzip\b/.test(accept)) {
+    zlib.gzip(body, (err, gz) => {
+      if (err) {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': body.length, ...CORS_HEADERS, ...SECURITY_HEADERS });
+        return res.end(body);
+      }
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8',
+        'Content-Encoding': 'gzip', 'Content-Length': gz.length, 'Vary': 'Accept-Encoding',
+        ...CORS_HEADERS, ...SECURITY_HEADERS });
+      res.end(gz);
+    });
+    return;
+  }
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': body.length, ...CORS_HEADERS, ...SECURITY_HEADERS });
+  res.end(body);
 }
+
+// حد بسيط لمحاولات الدخول/التسجيل من نفس العنوان ضد التخمين
+const authAttempts = new Map(); // ip -> [timestamps]
+function authRateLimited(req) {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
+    .split(',')[0].trim();
+  const now = Date.now();
+  const list = (authAttempts.get(ip) || []).filter(t => now - t < 10 * 60 * 1000);
+  list.push(now);
+  authAttempts.set(ip, list);
+  if (authAttempts.size > 5000) authAttempts.clear();
+  return list.length > 60;
+}
+
+// تنظيف دوري: إشارات ودعوات واتصالات قديمة ما عاد لها فايدة
+function pruneOldData() {
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1000;
+  const before = db.signals.length + db.invites.length + db.calls.length;
+  db.signals = db.signals.filter(x => now - Date.parse(x.createdAt || 0) < day);
+  db.invites = db.invites.filter(x => x.status === 'pending'
+    || now - Date.parse(x.createdAt || 0) < 7 * day);
+  db.calls = db.calls.filter(x => ['ringing', 'active'].includes(x.status)
+    || now - Date.parse(x.createdAt || 0) < 7 * day);
+  if (db.signals.length + db.invites.length + db.calls.length !== before) saveDb();
+}
+setInterval(pruneOldData, 60 * 60 * 1000).unref();
 function fail(res, status, error, extra) {
   return sendJson(res, status, { ok: false, error, ...(extra || {}) });
 }
@@ -386,11 +444,23 @@ function selfUser(account) {
     lastLoginAt: account.lastLoginAt || null
   };
 }
+function commentView(c) {
+  const owner = accountById(c.userId);
+  return { id: c.id, userId: c.userId, name: owner ? owner.displayName : (c.name || 'لاعب'),
+    owner: miniUser(owner), text: c.text, createdAt: c.createdAt };
+}
 function videoView(video, viewer) {
   const owner = accountById(video.ownerId);
+  const likes = Array.isArray(video.likes) ? video.likes : [];
+  const comments = Array.isArray(video.comments) ? video.comments : [];
   return {
     id: video.id,
     title: video.title,
+    mediaType: video.mediaType || 'video',
+    likes: likes.length,
+    likedByMe: !!(viewer && likes.includes(viewer.id)),
+    commentCount: comments.length,
+    comments: comments.slice(-100).map(commentView),
     privacy: video.privacy,
     isPublic: video.privacy === 'public',
     ownerId: video.ownerId,
@@ -409,11 +479,31 @@ function canSeeVideo(video, viewer) {
   if (video.privacy !== 'public') return false;
   // المخفي من البحث: منشوراته العامة ما تظهر لغيره حتى لو كانت public
   const owner = accountById(video.ownerId);
+  if (owner && viewer && blockedEither(owner, viewer)) return false;
   return !owner || owner.visibleInSearch !== false;
+}
+const VOICE_PRESENCE_TTL_MS = 25000;
+function pruneVoiceMembers(room) {
+  if (!room.voiceMembers || typeof room.voiceMembers !== 'object' || Array.isArray(room.voiceMembers)) room.voiceMembers = {};
+  const cutoff = Date.now() - VOICE_PRESENCE_TTL_MS;
+  for (const [id, v] of Object.entries(room.voiceMembers)) {
+    if (!v || Date.parse(v.lastSeenAt || '') < cutoff || !(room.members || []).includes(id)) delete room.voiceMembers[id];
+  }
+  return room.voiceMembers;
+}
+function touchVoiceMember(room, userId, muted) {
+  const voice = pruneVoiceMembers(room);
+  voice[userId] = { lastSeenAt: nowIso(), muted: !!muted };
+  return voice;
 }
 function roomView(room, viewer) {
   const owner = accountById(room.ownerId);
   const members = (room.members || []).map(id => miniUser(accountById(id))).filter(Boolean);
+  const voice = pruneVoiceMembers(room);
+  const voiceMembers = Object.keys(voice).map(id => {
+    const u = miniUser(accountById(id));
+    return u ? { ...u, muted: !!voice[id].muted, voiceLastSeenAt: voice[id].lastSeenAt } : null;
+  }).filter(Boolean);
   return {
     id: room.id,
     name: room.name,
@@ -424,20 +514,28 @@ function roomView(room, viewer) {
     hasPin: !!room.pinHash,
     members,                       // الموجودون في الغرفة الآن
     memberIds: members.map(m => m.id),
+    voiceMembers,                  // المنضمون بالصوت فعلاً (حضور حديث)
+    voiceMemberIds: voiceMembers.map(m => m.id),
+    voiceMemberCount: voiceMembers.length,
     memberCount: members.length,
     isMember: !!(viewer && (room.members || []).includes(viewer.id)),
     isOwner: !!(viewer && viewer.id === room.ownerId),
     createdAt: room.createdAt
   };
 }
-function messageView(m) {
+function messageView(m, viewerId) {
+  const reactions = {};
+  for (const e of Object.values(m.reactions || {})) reactions[e] = (reactions[e] || 0) + 1;
   const view = {
     id: m.id, fromUserId: m.fromUserId, toUserId: m.toUserId,
-    text: m.text, type: m.type || 'text',
-    durationMs: m.durationMs || 0,
-    createdAt: m.createdAt, readAt: m.readAt || null
+    text: m.deleted ? '' : m.text, type: m.type || 'text',
+    durationMs: m.deleted ? 0 : (m.durationMs || 0),
+    createdAt: m.createdAt, readAt: m.readAt || null,
+    deleted: !!m.deleted, editedAt: m.deleted ? null : (m.editedAt || null),
+    replyTo: (!m.deleted && m.replyTo) ? { ...m.replyTo } : null, reactions,
+    myReaction: viewerId && m.reactions ? (m.reactions[viewerId] || '') : ''
   };
-  if (view.type === 'voice') view.fileUrl = '/api/messages/voice/' + m.id + '/file';
+  if (view.type === 'voice' && !m.deleted) view.fileUrl = '/api/messages/voice/' + m.id + '/file';
   return view;
 }
 function matchesQuery(q, values) {
@@ -507,7 +605,7 @@ async function handleRegister(req, res) {
     bio: '', game: cleanText(body.game, 50), status: 'offline',
     age: null, hideAge: false,
     visibleInSearch: body.visibleInSearch !== false,
-    friends: [], friendRequestsIn: [], friendRequestsOut: [],
+    friends: [], blocked: [], friendRequestsIn: [], friendRequestsOut: [],
     createdAt: nowIso(), lastLoginAt: null
   };
   account.gamerId = account.id;
@@ -605,7 +703,7 @@ async function handleVerifyCode(req, res) {
       displayName: cleanText(body.displayName || body.name, 50) || email.split('@')[0],
       photo: '', avatarUrl: '',
       bio: '', game: '', status: 'offline', age: null, hideAge: false,
-      visibleInSearch: true, friends: [], friendRequestsIn: [], friendRequestsOut: [],
+      visibleInSearch: true, friends: [], blocked: [], friendRequestsIn: [], friendRequestsOut: [],
       createdAt: nowIso(), lastLoginAt: null
     };
     account.id = newNumericId();
@@ -661,8 +759,12 @@ async function handleUpdateProfile(req, res) {
   const photoValue = body.photo !== undefined ? body.photo
     : (body.avatarUrl !== undefined ? body.avatarUrl : body.avatar);
   if (photoValue !== undefined) {
-    if (String(photoValue || '').length > 200000) return fail(res, 400, 'الصورة كبيرة زيادة');
-    account.photo = cleanText(photoValue, 200000);
+    const photo = String(photoValue || '').trim();
+    if (photo.length > 200000) return fail(res, 400, 'الصورة كبيرة زيادة، اختر صورة أصغر');
+    const validPhoto = photo === '' || /^https?:\/\//i.test(photo) ||
+      /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(photo);
+    if (!validPhoto) return fail(res, 400, 'صيغة صورة البروفايل غير مدعومة، اختر صورة من الجوال');
+    account.photo = photo;
     account.avatarUrl = account.photo;
   }
   saveDb();
@@ -675,7 +777,7 @@ function handleSearchUsers(req, res, url) {
   const q = cleanText(url.searchParams.get('q'), 100);
   const users = allAccounts()
     .filter(a => a.id !== viewer.id)
-    .filter(a => a.visibleInSearch !== false) // المخفي ما يظهر في البحث
+    .filter(a => a.visibleInSearch !== false && !blockedEither(a, viewer)) // المخفي والمحظور ما يظهر
     .filter(a => matchesQuery(q, [a.displayName, a.id, a.game]))
     .sort((a, b) => (b.id === q) - (a.id === q) || a.displayName.localeCompare(b.displayName))
     .slice(0, 50)
@@ -694,7 +796,7 @@ function handleSuggestedUsers(req, res, url) {
   limit = Math.min(limit, 100);
   const users = allAccounts()
     .filter(a => a.id !== viewer.id)
-    .filter(a => a.visibleInSearch !== false) // المخفي ما يظهر في المقترحين
+    .filter(a => a.visibleInSearch !== false && !blockedEither(a, viewer))
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)) ||
       String(b.id).localeCompare(String(a.id)))
     .slice(0, limit)
@@ -709,6 +811,7 @@ function handleGetUser(req, res, userId) {
   if (!account) return fail(res, 404, 'الشخص غير موجود');
   // المخفي: صفحته ما تنفتح مباشرة لغير أصدقائه (الأصدقاء الحاليون يقدرون يشوفون ملفه،
   // لكن منشوراته العامة تبقى مخفية عنهم بعد — انظر canSeeVideo)
+  if (blockedEither(account, viewer) && viewer.id !== account.id) return fail(res, 404, 'الشخص غير موجود');
   const isFriend = (viewer.friends || []).includes(account.id);
   if (account.visibleInSearch === false && viewer.id !== account.id && !isFriend) {
     return fail(res, 404, 'الشخص غير موجود');
@@ -771,6 +874,7 @@ async function handleAddFriend(req, res) {
   if (target.error) return fail(res, target.status || 400, target.error, { candidates: target.candidates });
   if (!target.account) return fail(res, 404, 'الشخص غير موجود');
   if (target.account.id === me.id) return fail(res, 400, 'ما تقدر تضيف نفسك');
+  if (blockedEither(me, target.account)) return fail(res, 403, 'ما تقدر تضيف هذا الشخص');
   ensureRequestFields(me); ensureRequestFields(target.account);
   if (me.friends.includes(target.account.id)) {
     return sendJson(res, 200, { ok: true, status: 'friends', friend: publicUser(target.account, me), friends: friendList(me), requests: requestLists(me) });
@@ -837,6 +941,29 @@ async function handleRemoveFriend(req, res, idFromPath) {
   return sendJson(res, 200, { ok: true, removedId: target.account.id, friends: friendList(me) });
 }
 
+// ---------- الحظر (متزامن عبر الخادم) ----------
+function blockedList(me){ return (me.blocked||[]).map(id=>accountById(id)).filter(Boolean).map(a=>publicUser(a,me)); }
+async function handleBlock(req,res,unblock){
+  const me=requireAuth(req,res); if(!me) return;
+  const body=await readJsonBody(req);
+  const target=resolveTargetUser(body,null,me);
+  if(target.error) return fail(res,target.status||400,target.error);
+  if(!target.account) return fail(res,404,'الشخص غير موجود');
+  if(target.account.id===me.id) return fail(res,400,'ما تقدر تحظر نفسك');
+  if(!Array.isArray(me.blocked)) me.blocked=[];
+  if(unblock){ me.blocked=me.blocked.filter(id=>id!==target.account.id); }
+  else {
+    if(!me.blocked.includes(target.account.id)) me.blocked.push(target.account.id);
+    // الحظر يلغي الصداقة والطلبات بين الطرفين
+    me.friends=(me.friends||[]).filter(id=>id!==target.account.id);
+    target.account.friends=(target.account.friends||[]).filter(id=>id!==me.id);
+    clearFriendRequest(me,target.account);
+  }
+  saveDb();
+  return sendJson(res,200,{ok:true,blocked:!unblock,blockedUsers:blockedList(me),friends:friendList(me)});
+}
+function handleListBlocked(req,res){ const me=requireAuth(req,res); if(!me) return; return sendJson(res,200,{ok:true,blockedUsers:blockedList(me)}); }
+
 // ---------- الغرف الصوتية ----------
 async function handleCreateRoom(req, res) {
   const me = requireAuth(req, res);
@@ -852,7 +979,7 @@ async function handleCreateRoom(req, res) {
     game: cleanText(body.game, 50),
     ownerId: me.id,
     pinHash: pin ? hashSecret(pin) : null, // الرقم السري ما ينحفظ بنصه أبداً
-    members: [me.id],
+    members: [me.id], voiceMembers: {},
     createdAt: nowIso()
   };
   db.rooms[room.id] = room;
@@ -905,6 +1032,24 @@ async function handleLeaveRoom(req, res, roomId) {
   if (!room) return fail(res, 404, 'الغرفة غير موجودة');
   await readJsonBody(req).catch(() => ({})); // الجسم اختياري هنا
   room.members = (room.members || []).filter(id => id !== me.id);
+  if (room.voiceMembers) delete room.voiceMembers[me.id];
+  saveDb();
+  return sendJson(res, 200, { ok: true, room: roomView(room, me) });
+}
+async function handleRoomVoicePresence(req, res, roomId) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const room = db.rooms[roomId];
+  if (!room) return fail(res, 404, 'الغرفة غير موجودة');
+  if (!(room.members || []).includes(me.id)) return fail(res, 403, 'لازم تدخل الغرفة أولاً');
+  const body = await readJsonBody(req).catch(() => ({}));
+  const action = String(body.action || 'join');
+  if (action === 'leave') {
+    pruneVoiceMembers(room);
+    delete room.voiceMembers[me.id];
+  } else if (action === 'join' || action === 'heartbeat') {
+    touchVoiceMember(room, me.id, !!body.muted);
+  } else return fail(res, 400, 'إجراء صوت غير صحيح');
   saveDb();
   return sendJson(res, 200, { ok: true, room: roomView(room, me) });
 }
@@ -917,6 +1062,79 @@ function handleDeleteRoom(req, res, roomId) {
   delete db.rooms[roomId];
   saveDb();
   return sendJson(res, 200, { ok: true, deletedId: roomId });
+}
+
+
+// ---------- كتابة الغرفة والتصويت (متزامنة بين الجوالين) ----------
+function roomMemberOrFail(req,res,roomId){
+  const me=requireAuth(req,res); if(!me) return null;
+  const room=db.rooms[roomId];
+  if(!room){ fail(res,404,'الغرفة غير موجودة'); return null; }
+  if(!(room.members||[]).includes(me.id)){ fail(res,403,'لازم تدخل الغرفة أولاً'); return null; }
+  return {me,room};
+}
+function roomMessageView(m){
+  const sender=accountById(m.senderId);
+  return {id:m.id,roomId:m.roomId,sender:m.senderId,senderId:m.senderId,
+    senderName:sender?sender.displayName:(m.senderName||'لاعب'),
+    text:m.text,type:m.type||'text',time:m.time,createdAt:m.createdAt};
+}
+async function handleRoomMessages(req,res,roomId){
+  const ctx=roomMemberOrFail(req,res,roomId); if(!ctx) return;
+  if(req.method==='GET'){
+    const msgs=db.roomMessages.filter(m=>m.roomId===roomId).slice(-100).map(roomMessageView);
+    return sendJson(res,200,{ok:true,messages:msgs});
+  }
+  const body=await readJsonBody(req);
+  const type=['text','sticker'].includes(String(body.type||'text'))?String(body.type||'text'):'text';
+  const text=cleanText(body.text, type==='sticker'?16:1000);
+  if(!text) return fail(res,400,'اكتب رسالة أولاً');
+  const msg={id:newId('rm'),roomId,senderId:ctx.me.id,senderName:ctx.me.displayName,
+    text,type,time:Date.now(),createdAt:nowIso()};
+  db.roomMessages.push(msg);
+  const mine=db.roomMessages.filter(m=>m.roomId===roomId);
+  if(mine.length>500){
+    const drop=new Set(mine.slice(0,mine.length-500).map(m=>m.id));
+    db.roomMessages=db.roomMessages.filter(m=>!drop.has(m.id));
+  }
+  saveDb();
+  return sendJson(res,201,{ok:true,message:roomMessageView(msg)});
+}
+function roomPollView(poll){
+  if(!poll) return null;
+  const creator=accountById(poll.creatorId);
+  return {id:poll.id,roomId:poll.roomId,question:poll.question,options:poll.options,
+    votes:poll.votes||{},creator:poll.creatorId,creatorId:poll.creatorId,
+    creatorName:creator?creator.displayName:(poll.creatorName||'لاعب'),
+    time:poll.time,createdAt:poll.createdAt};
+}
+async function handleRoomPoll(req,res,roomId,action){
+  const ctx=roomMemberOrFail(req,res,roomId); if(!ctx) return;
+  const poll=db.roomPolls[roomId]||null;
+  if(req.method==='GET') return sendJson(res,200,{ok:true,poll:roomPollView(poll)});
+  const body=await readJsonBody(req).catch(()=>({}));
+  if(action==='vote'){
+    if(!poll) return fail(res,404,'لا يوجد تصويت الآن');
+    const idx=parseInt(body.option,10);
+    if(!(idx>=0&&idx<poll.options.length)) return fail(res,400,'خيار غير صحيح');
+    poll.votes=poll.votes||{}; poll.votes[ctx.me.id]=idx; saveDb();
+    return sendJson(res,200,{ok:true,poll:roomPollView(poll)});
+  }
+  if(action==='end'){
+    if(!poll) return sendJson(res,200,{ok:true,poll:null});
+    if(poll.creatorId!==ctx.me.id&&ctx.room.ownerId!==ctx.me.id)
+      return fail(res,403,'منشئ التصويت أو صاحب الغرفة بس يقدر ينهيه');
+    delete db.roomPolls[roomId]; saveDb();
+    return sendJson(res,200,{ok:true,poll:null});
+  }
+  const question=cleanText(body.question,200);
+  const options=(Array.isArray(body.options)?body.options:[])
+    .map(o=>cleanText(o,80)).filter(Boolean).slice(0,3);
+  if(!question||options.length<2) return fail(res,400,'اكتب السؤال وخيارين على الأقل');
+  const next={id:newId('rp'),roomId,question,options,votes:{},
+    creatorId:ctx.me.id,creatorName:ctx.me.displayName,time:Date.now(),createdAt:nowIso()};
+  db.roomPolls[roomId]=next; saveDb();
+  return sendJson(res,201,{ok:true,poll:roomPollView(next)});
 }
 
 // ---------- منشورات الفيديو ----------
@@ -941,20 +1159,24 @@ function handleUploadVideo(req, res, url) {
     req.headers['x-video-privacy'] || url.searchParams.get('privacy') || url.searchParams.get('visibility') || 'public');
   if (!privacy) { req.resume(); return fail(res, 400, 'الخصوصية لازم تكون public أو private'); }
   const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-  if (contentType && !contentType.startsWith('video/') && contentType !== 'application/octet-stream') {
+  const isPhoto = contentType.startsWith('image/');
+  const maxBytes = isPhoto ? 8 * 1024 * 1024 : MAX_VIDEO_BYTES;
+  if (contentType && !contentType.startsWith('video/') && !isPhoto && contentType !== 'application/octet-stream') {
     req.resume();
-    return fail(res, 415, 'لازم ترفع ملف فيديو (Content-Type: video/mp4 مثلاً)');
+    return fail(res, 415, 'لازم ترفع فيديو أو صورة');
   }
   const declared = parseInt(req.headers['content-length'] || '0', 10);
-  if (declared > MAX_VIDEO_BYTES) {
+  if (declared > maxBytes) {
     req.resume();
-    return fail(res, 413, 'الفيديو أكبر من 20MB');
+    return fail(res, 413, isPhoto ? 'الصورة أكبر من 8MB' : 'الفيديو أكبر من 20MB');
   }
   const fileNameHeader = decodeHeaderValue(req.headers['x-file-name'] || url.searchParams.get('fileName') || '');
   let ext = path.extname(path.basename(fileNameHeader)).toLowerCase();
-  if (ext && !VIDEO_EXTS[ext]) { req.resume(); return fail(res, 415, 'صيغة الفيديو غير مدعومة'); }
+  const IMAGE_EXTS = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
+  const allowedExts = isPhoto ? IMAGE_EXTS : VIDEO_EXTS;
+  if (ext && !allowedExts[ext]) { req.resume(); return fail(res, 415, isPhoto ? 'صيغة الصورة غير مدعومة' : 'صيغة الفيديو غير مدعومة'); }
   if (!ext) {
-    ext = Object.keys(VIDEO_EXTS).find(e => VIDEO_EXTS[e] === contentType) || '.mp4';
+    ext = Object.keys(allowedExts).find(e => allowedExts[e] === contentType) || (isPhoto ? '.jpg' : '.mp4');
   }
   const title = cleanText(
     decodeHeaderValue(req.headers['x-video-title'] || '') ||
@@ -971,11 +1193,11 @@ function handleUploadVideo(req, res, url) {
   req.on('data', chunk => {
     if (rejected) return;
     size += chunk.length;
-    if (size > MAX_VIDEO_BYTES) {
+    if (size > maxBytes) {
       rejected = true;
       out.destroy();
       fs.unlink(filePath, () => {});
-      fail(res, 413, 'الفيديو أكبر من 20MB');
+      fail(res, 413, isPhoto ? 'الصورة أكبر من 8MB' : 'الفيديو أكبر من 20MB');
       req.resume();
       return;
     }
@@ -989,10 +1211,10 @@ function handleUploadVideo(req, res, url) {
         return fail(res, 400, 'ملف الفيديو فاضي');
       }
       const video = {
-        id: videoId, title, privacy,
+        id: videoId, title, privacy, mediaType: isPhoto ? 'photo' : 'video',
         ownerId: me.id, fileName: storedName,
-        contentType: VIDEO_EXTS[ext] || contentType || 'video/mp4',
-        size, createdAt: nowIso()
+        contentType: allowedExts[ext] || contentType || (isPhoto ? 'image/jpeg' : 'video/mp4'),
+        size, likes: [], comments: [], createdAt: nowIso()
       };
       db.videos[video.id] = video;
       try { saveDb(); } catch (e) {
@@ -1086,6 +1308,33 @@ function handleVideoFile(req, res, videoId) {
   if (req.method === 'HEAD') return res.end();
   return fs.createReadStream(filePath).pipe(res);
 }
+async function handleVideoLike(req, res, videoId) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const video = db.videos[videoId];
+  if (!video || !canSeeVideo(video, me)) return fail(res, 404, 'المنشور غير موجود');
+  await readJsonBody(req).catch(() => ({}));
+  video.likes = Array.isArray(video.likes) ? video.likes : [];
+  const i = video.likes.indexOf(me.id);
+  if (i >= 0) video.likes.splice(i, 1); else video.likes.push(me.id);
+  saveDb();
+  return sendJson(res, 200, { ok: true, video: videoView(video, me) });
+}
+async function handleVideoComment(req, res, videoId) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const video = db.videos[videoId];
+  if (!video || !canSeeVideo(video, me)) return fail(res, 404, 'المنشور غير موجود');
+  const body = await readJsonBody(req);
+  const text = cleanText(body.text, 500);
+  if (!text) return fail(res, 400, 'اكتب التعليق أولاً');
+  video.comments = Array.isArray(video.comments) ? video.comments : [];
+  const comment = { id: newId('c'), userId: me.id, name: me.displayName, text, createdAt: nowIso() };
+  video.comments.push(comment);
+  if (video.comments.length > 500) video.comments = video.comments.slice(-500);
+  saveDb();
+  return sendJson(res, 201, { ok: true, comment: commentView(comment), video: videoView(video, me) });
+}
 function handleDeleteVideo(req, res, videoId) {
   const me = requireAuth(req, res);
   if (!me) return;
@@ -1132,6 +1381,7 @@ function canSeeStory(st, viewer) {
   if (viewer.id === st.ownerId) return true;
   const owner = accountById(st.ownerId);
   if (!owner) return false;
+  if (blockedEither(owner, viewer)) return false;
   if (owner.visibleInSearch === false && !(viewer.friends || []).includes(owner.id)) return false;
   return true;
 }
@@ -1247,6 +1497,21 @@ function handleDeleteStory(req, res, storyId) {
 }
 
 // ---------- الرسائل الخاصة ----------
+function replySnapshot(me, other, replyToId) {
+  const id = String(replyToId || '').trim();
+  if (!id) return null;
+  const target = db.messages.find(m => m.id === id);
+  const sameConversation = target && ((target.fromUserId === me.id && target.toUserId === other.id) ||
+    (target.fromUserId === other.id && target.toUserId === me.id));
+  if (!sameConversation || target.deleted) return { error: 'الرسالة اللي ترد عليها غير موجودة' };
+  const sender = accountById(target.fromUserId);
+  const type = target.type || 'text';
+  return {
+    id: target.id, fromUserId: target.fromUserId,
+    senderName: sender ? sender.displayName : 'لاعب', type,
+    text: type === 'voice' ? '🎙️ رسالة صوتية' : cleanText(target.text, 240)
+  };
+}
 async function handleSendMessage(req, res) {
   const me = requireAuth(req, res);
   if (!me) return;
@@ -1258,13 +1523,17 @@ async function handleSendMessage(req, res) {
   const other = accountById(toUserId);
   if (!other) return fail(res, 404, 'الشخص غير موجود');
   if (other.id === me.id) return fail(res, 400, 'ما تقدر ترسل لنفسك');
+  if (blockedEither(me, other)) return fail(res, 403, 'ما تقدر ترسل لهذا الشخص');
+  const replyTo = replySnapshot(me, other, body.replyToId);
+  if (replyTo && replyTo.error) return fail(res, 400, replyTo.error);
   const message = {
     id: newId('m'), fromUserId: me.id, toUserId: other.id,
-    text, createdAt: nowIso(), readAt: null
+    text, replyTo, createdAt: nowIso(), readAt: null
   };
   db.messages.push(message);
+  typingAt.delete(me.id + '>' + other.id);
   saveDb();
-  return sendJson(res, 201, { ok: true, message: messageView(message) });
+  return sendJson(res, 201, { ok: true, message: messageView(message, me.id) });
 }
 function handleGetConversation(req, res, userId) {
   const me = requireAuth(req, res);
@@ -1272,16 +1541,81 @@ function handleGetConversation(req, res, userId) {
   const other = accountById(userId);
   if (!other) return fail(res, 404, 'الشخص غير موجود');
   let changed = false;
-  const messages = db.messages
+  const all = db.messages
     .filter(m => (m.fromUserId === me.id && m.toUserId === other.id) ||
                  (m.fromUserId === other.id && m.toUserId === me.id))
-    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id))
-    .map(m => {
-      if (m.toUserId === me.id && !m.readAt) { m.readAt = nowIso(); changed = true; }
-      return messageView(m);
-    });
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
+  for (const m of all) {
+    if (m.toUserId === me.id && !m.readAt) { m.readAt = nowIso(); changed = true; }
+  }
   if (changed) saveDb();
-  return sendJson(res, 200, { ok: true, user: publicUser(other, me), messages });
+  const messages = all.slice(-200).map(m => messageView(m, me.id));
+  const typing = Date.now() - (typingAt.get(other.id + '>' + me.id) || 0) < 6000;
+  return sendJson(res, 200, { ok: true, user: publicUser(other, me), messages, typing });
+}
+async function handleTyping(req, res) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const body = await readJsonBody(req);
+  const other = accountById(String(body.toUserId || '').trim());
+  if (!other || other.id === me.id || blockedEither(me, other)) return fail(res, 404, 'الشخص غير موجود');
+  typingAt.set(me.id + '>' + other.id, Date.now());
+  return sendJson(res, 200, { ok: true });
+}
+
+// تفاعل على رسالة خاصة: يوصل الطرفين، والضغط على نفس التفاعل يلغيه
+const REACTION_EMOJIS = ['❤️', '😂', '🔥', '👍'];
+async function handleReactMessage(req, res) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const body = await readJsonBody(req);
+  const m = db.messages.find(x => x.id === String(body.messageId || ''));
+  if (!m) return fail(res, 404, 'الرسالة غير موجودة');
+  if (m.fromUserId !== me.id && m.toUserId !== me.id)
+    return fail(res, 403, 'هذه الرسالة مو لك');
+  if (m.deleted) return fail(res, 400, 'الرسالة محذوفة');
+  const emoji = String(body.emoji || '');
+  if (emoji && !REACTION_EMOJIS.includes(emoji))
+    return fail(res, 400, 'تفاعل غير مدعوم');
+  m.reactions = m.reactions || {};
+  if (!emoji || m.reactions[me.id] === emoji) delete m.reactions[me.id];
+  else m.reactions[me.id] = emoji;
+  saveDb();
+  return sendJson(res, 200, { ok: true, message: messageView(m, me.id) });
+}
+
+// تعديل رسالتي عند الكل (المرسل بس، نصية وغير محذوفة)
+async function handleEditMessage(req, res) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const body = await readJsonBody(req);
+  const m = db.messages.find(x => x.id === String(body.messageId || ''));
+  if (!m) return fail(res, 404, 'الرسالة غير موجودة');
+  if (m.fromUserId !== me.id) return fail(res, 403, 'تقدر تعدّل رسائلك بس');
+  if (m.deleted) return fail(res, 400, 'الرسالة محذوفة');
+  if ((m.type || 'text') !== 'text') return fail(res, 400, 'هذه الرسالة ما تتعدل');
+  const text = cleanText(body.text, 2000);
+  if (!text) return fail(res, 400, 'اكتب نص الرسالة');
+  m.text = text;
+  m.editedAt = nowIso();
+  saveDb();
+  return sendJson(res, 200, { ok: true, message: messageView(m, me.id) });
+}
+// حذف رسالتي عند الكل (المرسل بس)
+async function handleDeleteMessage(req, res) {
+  const me = requireAuth(req, res);
+  if (!me) return;
+  const body = await readJsonBody(req);
+  const m = db.messages.find(x => x.id === String(body.messageId || ''));
+  if (!m) return fail(res, 404, 'الرسالة غير موجودة');
+  if (m.fromUserId !== me.id) return fail(res, 403, 'تقدر تحذف رسائلك بس');
+  m.deleted = true;
+  m.text = '';
+  m.editedAt = null;
+  m.replyTo = null;
+  m.reactions = {};
+  saveDb();
+  return sendJson(res, 200, { ok: true, message: messageView(m, me.id) });
 }
 function handleListConversations(req, res) {
   const me = requireAuth(req, res);
@@ -1292,7 +1626,7 @@ function handleListConversations(req, res) {
     const otherId = m.fromUserId === me.id ? m.toUserId : m.fromUserId;
     const entry = byOther.get(otherId) || { user: publicUser(accountById(otherId), me), lastMessage: null, unreadCount: 0 };
     if (!entry.lastMessage || String(m.createdAt) >= String(entry.lastMessage.createdAt)) {
-      entry.lastMessage = messageView(m);
+      entry.lastMessage = messageView(m, me.id);
     }
     if (m.toUserId === me.id && !m.readAt) entry.unreadCount++;
     byOther.set(otherId, entry);
@@ -1315,6 +1649,7 @@ function handleUploadVoiceMessage(req, res, url) {
   const other = accountById(toUserId);
   if (!other) { req.resume(); return fail(res, 404, 'الشخص غير موجود'); }
   if (other.id === me.id) { req.resume(); return fail(res, 400, 'ما تقدر ترسل لنفسك'); }
+  if (blockedEither(me, other)) { req.resume(); return fail(res, 403, 'ما تقدر ترسل لهذا الشخص'); }
   const declared = parseInt(req.headers['content-length'] || '0', 10);
   if (declared > MAX_VOICE_BYTES) { req.resume(); return fail(res, 413, 'الرسالة الصوتية أكبر من 5MB'); }
   const id = newId('m');
@@ -1347,7 +1682,7 @@ function handleUploadVoiceMessage(req, res, url) {
         fs.unlink(filePath, () => {});
         return fail(res, 500, 'ما قدرنا نحفظ الرسالة الصوتية، حاول مرة ثانية');
       }
-      return sendJson(res, 201, { ok: true, message: messageView(message) });
+      return sendJson(res, 201, { ok: true, message: messageView(message, me.id) });
     });
   });
   req.on('error', () => {
@@ -1416,6 +1751,7 @@ async function handleStartCall(req, res) {
   if (target.error) return fail(res, target.status || 400, target.error, { candidates: target.candidates });
   if (!target.account) return fail(res, 404, 'الشخص غير موجود');
   if (target.account.id === me.id) return fail(res, 400, 'ما تقدر تتصل على نفسك');
+  if (blockedEither(me, target.account)) return fail(res, 403, 'ما تقدر تتصل على هذا الشخص');
   const mine = activeCallFor(me.id);
   if (mine && mine.calleeId === target.account.id && mine.status === 'ringing') {
     return sendJson(res, 200, { ok: true, call: callView(mine, me) });
@@ -1519,7 +1855,7 @@ function pruneSignals() {
 }
 function pushSignal(scope, scopeId, fromUserId, toUserId, body) {
   const type = String(body.type || '').trim();
-  if (!['offer','answer','ice','bye','restart','renegotiate','share-on','share-off'].includes(type)) return { error: 'نوع إشارة غير صحيح' };
+  if (!['offer','answer','ice','bye','restart','renegotiate','share-on','share-off','gift'].includes(type)) return { error: 'نوع إشارة غير صحيح' };
   const data = body.data === undefined ? '' : String(body.data);
   if (data.length > 60000) return { error: 'الإشارة كبيرة زيادة' };
   pruneSignals();
@@ -1568,10 +1904,19 @@ async function handleRoomSignal(req, res, roomId) {
   if (!(room.members || []).includes(me.id)) return fail(res, 403, 'لازم تدخل الغرفة أولاً');
   const body = await readJsonBody(req);
   const toUserId = String(body.toUserId || '').trim();
-  if (!toUserId || !(room.members || []).includes(toUserId)) {
+  const isGift = String(body.type || '') === 'gift';
+  if (isGift) {
+    let gift = {};
+    try { gift = JSON.parse(String(body.data || '{}')); } catch (_) {}
+    if (!['crown','fire','rocket','trophy','confetti'].includes(gift.gift))
+      return fail(res, 400, 'هدية غير مدعومة');
+    body.data = JSON.stringify({ gift: gift.gift, fromName: me.displayName });
+  } else if (!toUserId || !(room.members || []).includes(toUserId)) {
     return fail(res, 400, 'الشخص مو موجود في الغرفة');
   }
-  const out = pushSignal('room', roomId, me.id, toUserId, body);
+  // إشارة الغرفة = أنا منضم بالصوت؛ حدّث حضوري حتى لا أختفي من mesh
+  touchVoiceMember(room, me.id, !!body.muted);
+  const out = pushSignal('room', roomId, me.id, isGift ? null : toUserId, body);
   if (out.error) return fail(res, 400, out.error);
   return sendJson(res, 201, { ok: true, signal: out.signal });
 }
@@ -1582,6 +1927,9 @@ function handleRoomSignals(req, res, roomId, url) {
   if (!room) return fail(res, 404, 'الغرفة غير موجودة');
   if (!(room.members || []).includes(me.id)) return fail(res, 403, 'لازم تدخل الغرفة أولاً');
   const after = parseInt(url.searchParams.get('after') || '0', 10) || 0;
+  if (url.searchParams.get('voice') === '1') {
+    touchVoiceMember(room, me.id, url.searchParams.get('muted') === '1');
+  } else pruneVoiceMembers(room);
   const signals = listSignals('room', roomId, me.id, after);
   return sendJson(res, 200, { ok: true, signals,
     lastSeq: signals.length ? signals[signals.length-1].seq : after,
@@ -1611,6 +1959,7 @@ async function handleInviteToRoom(req, res, roomId) {
   if (target.error) return fail(res, target.status || 400, target.error, { candidates: target.candidates });
   if (!target.account) return fail(res, 404, 'الشخص غير موجود');
   if (target.account.id === me.id) return fail(res, 400, 'ما تقدر تدعو نفسك');
+  if (blockedEither(me, target.account)) return fail(res, 403, 'ما تقدر تدعو هذا الشخص');
   let inv = db.invites.find(i => i.roomId === roomId && i.toUserId === target.account.id && i.status === 'pending');
   if (!inv) {
     inv = { id: newId('i'), roomId, roomName: room.name, fromUserId: me.id,
@@ -1668,7 +2017,7 @@ function handleNotifications(req, res) {
       user: publicUser(accountById(m.fromUserId), me), count: 0, lastMessage: null };
     e.count++;
     if (!e.lastMessage || String(m.createdAt) >= String(e.lastMessage.createdAt))
-      e.lastMessage = messageView(m);
+      e.lastMessage = messageView(m, me.id);
     bySender.set(m.fromUserId, e);
   }
   const messages = [...bySender.values()].filter(e => e.user);
@@ -1687,12 +2036,16 @@ const server = http.createServer(async (req, res) => {
     if (method === 'OPTIONS') return sendJson(res, 200, { ok: true });
     if (method === 'GET' && (p === '/' || p === '/api/health')) {
       return sendJson(res, 200, {
-        ok: true, status: 'ok', name: 'No Name server', version: 8,
+        ok: true, status: 'ok', name: 'No Name server', version: 16,
         time: nowIso(), smtp: smtpReady ? 'مضبوط' : 'وضع تطوير (بدون إرسال بريد)'
       });
     }
 
     // حسابات
+    if (method === 'POST' && (p === '/api/register' || p === '/api/login')
+        && authRateLimited(req)) {
+      return fail(res, 429, 'محاولات كثيرة، انتظر شوي وحاول مرة ثانية');
+    }
     if (method === 'POST' && p === '/api/register') return await handleRegister(req, res);
     if (method === 'POST' && p === '/api/login') return await handleLogin(req, res);
     if (method === 'POST' && p === '/api/request-code') return await handleRequestCode(req, res);
@@ -1721,6 +2074,9 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && (p === '/api/friends/requests/reject' || p === '/api/friends/requests/cancel')) return await handleFriendRequestAction(req, res, 'reject');
     if (method === 'POST' && p === '/api/friends/remove') return await handleRemoveFriend(req, res, null);
     if (method === 'DELETE' && p === '/api/friends') return await handleRemoveFriend(req, res, null);
+    if (method === 'POST' && p === '/api/block') return await handleBlock(req, res, false);
+    if (method === 'POST' && (p === '/api/block/remove' || p === '/api/unblock')) return await handleBlock(req, res, true);
+    if (method === 'GET' && p === '/api/blocked') return handleListBlocked(req, res);
     if (method === 'DELETE' && seg.length === 3 && seg[0] === 'api' && seg[1] === 'friends') {
       return await handleRemoveFriend(req, res, seg[2]);
     }
@@ -1744,6 +2100,20 @@ const server = http.createServer(async (req, res) => {
       return handleDeleteRoom(req, res, seg[2]);
     }
 
+
+    if (seg.length === 4 && seg[0] === 'api' && seg[1] === 'rooms' && seg[3] === 'messages' &&
+        (method === 'GET' || method === 'POST')) {
+      return await handleRoomMessages(req, res, seg[2]);
+    }
+    if (seg.length === 4 && seg[0] === 'api' && seg[1] === 'rooms' && seg[3] === 'poll' &&
+        (method === 'GET' || method === 'POST')) {
+      return await handleRoomPoll(req, res, seg[2], 'create');
+    }
+    if (method === 'POST' && seg.length === 5 && seg[0] === 'api' && seg[1] === 'rooms' &&
+        seg[3] === 'poll' && ['vote','end'].includes(seg[4])) {
+      return await handleRoomPoll(req, res, seg[2], seg[4]);
+    }
+
     // فيديو (search قبل :id)
     if (method === 'POST' && p === '/api/videos') return handleUploadVideo(req, res, url);
     if (method === 'GET' && p === '/api/videos') return handleListVideos(req, res);
@@ -1756,6 +2126,12 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'DELETE' && seg.length === 3 && seg[0] === 'api' && seg[1] === 'videos') {
       return handleDeleteVideo(req, res, seg[2]);
+    }
+    if (method === 'POST' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'videos' && seg[3] === 'like') {
+      return await handleVideoLike(req, res, seg[2]);
+    }
+    if (method === 'POST' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'videos' && seg[3] === 'comments') {
+      return await handleVideoComment(req, res, seg[2]);
     }
 
 
@@ -1774,6 +2150,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'GET' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'calls' && seg[3] === 'signals') {
       return handleCallSignals(req, res, seg[2], url);
+    }
+    if (method === 'POST' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'rooms' && seg[3] === 'voice') {
+      return await handleRoomVoicePresence(req, res, seg[2]);
     }
     if (method === 'POST' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'rooms' && seg[3] === 'signal') {
       return await handleRoomSignal(req, res, seg[2]);
@@ -1808,6 +2187,10 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && p === '/api/messages/voice') return handleUploadVoiceMessage(req, res, url);
     if (method === 'GET' && seg.length === 5 && seg[0] === 'api' && seg[1] === 'messages' &&
         seg[2] === 'voice' && seg[4] === 'file') return handleVoiceMessageFile(req, res, seg[3]);
+    if (method === 'POST' && p === '/api/messages/typing') return await handleTyping(req, res);
+    if (method === 'POST' && p === '/api/messages/react') return await handleReactMessage(req, res);
+    if (method === 'POST' && p === '/api/messages/edit') return await handleEditMessage(req, res);
+    if (method === 'POST' && p === '/api/messages/delete') return await handleDeleteMessage(req, res);
     if (method === 'POST' && p === '/api/messages') return await handleSendMessage(req, res);
     if (method === 'GET' && p === '/api/messages') return handleListConversations(req, res);
     if (method === 'GET' && seg.length === 3 && seg[0] === 'api' && seg[1] === 'messages') {
@@ -1822,6 +2205,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 server.listen(PORT, '0.0.0.0', () => {
   console.log('خادم No Name شغال على المنفذ ' + PORT);
   console.log(smtpReady
