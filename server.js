@@ -31,6 +31,9 @@ const MAX_CODES_PER_HOUR = 5;            // حد طلبات الكود للبر�
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // الجلسة 30 يوم
 const MAX_VIDEO_BYTES = 20 * 1024 * 1024;        // أكبر فيديو 20MB
 const MAX_JSON_BYTES = 256 * 1024;
+const MAX_VAULT_CONTACTS = 5000;      // أقصى أرقام في مستودع الحساب
+const MAX_VAULT_MEDIA_ITEMS = 300;    // أقصى صور/فيديوهات في المستودع
+const MAX_VAULT_MEDIA_BYTES = 200 * 1024 * 1024; // سعة مستودع الوسائط للحساب
 const VIDEO_EXTS = {
   '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime',
   '.webm': 'video/webm', '.mkv': 'video/x-matroska',
@@ -85,6 +88,8 @@ db.invites = Array.isArray(db.invites) ? db.invites : [];
 db.stories = (db.stories && typeof db.stories === 'object' && !Array.isArray(db.stories)) ? db.stories : {};
 db.roomMessages = Array.isArray(db.roomMessages) ? db.roomMessages : [];
 db.roomPolls = (db.roomPolls && typeof db.roomPolls === 'object' && !Array.isArray(db.roomPolls)) ? db.roomPolls : {};
+db.vaultContacts = (db.vaultContacts && typeof db.vaultContacts === 'object' && !Array.isArray(db.vaultContacts)) ? db.vaultContacts : {};
+db.vaultMedia = (db.vaultMedia && typeof db.vaultMedia === 'object' && !Array.isArray(db.vaultMedia)) ? db.vaultMedia : {};
 
 function saveDb() {
   fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
@@ -328,14 +333,15 @@ function fail(res, status, error, extra) {
   return sendJson(res, status, { ok: false, error, ...(extra || {}) });
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes) {
+  const limit = maxBytes || MAX_JSON_BYTES;
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     let tooBig = false;
     req.on('data', c => {
       size += c.length;
-      if (size > MAX_JSON_BYTES) { tooBig = true; return; }
+      if (size > limit) { tooBig = true; return; }
       chunks.push(c);
     });
     req.on('end', () => {
@@ -1347,6 +1353,265 @@ function handleDeleteVideo(req, res, videoId) {
   return sendJson(res, 200, { ok: true, deletedId: videoId });
 }
 
+
+// ---------- المستودع الخاص: أرقام وصور وفيديوهات صاحب الحساب فقط ----------
+// كل عنصر مربوط بـ ownerId، وأي حساب آخر لا يراه ولا يقدر يجلبه (404).
+function vaultContactView(c) {
+  return { id: c.id, name: c.name, phone: c.phone,
+    createdAt: c.createdAt, updatedAt: c.updatedAt || c.createdAt };
+}
+function vaultMediaView(m) {
+  return { id: m.id, type: m.type, title: m.title, fileName: m.originalName || m.title,
+    contentType: m.contentType, size: m.size, createdAt: m.createdAt,
+    url: '/api/vault/media/' + m.id + '/file' };
+}
+function myVaultContacts(me) {
+  return Object.values(db.vaultContacts).filter(c => c.ownerId === me.id)
+    .sort((a, b) => String(a.name).localeCompare(String(b.name), 'ar'));
+}
+function myVaultMedia(me) {
+  return Object.values(db.vaultMedia).filter(m => m.ownerId === me.id)
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+}
+function vaultUsage(me) {
+  const media = myVaultMedia(me);
+  return { contacts: myVaultContacts(me).length, mediaItems: media.length,
+    mediaBytes: media.reduce((sum, m) => sum + (m.size || 0), 0),
+    maxContacts: MAX_VAULT_CONTACTS, maxMediaItems: MAX_VAULT_MEDIA_ITEMS,
+    maxMediaBytes: MAX_VAULT_MEDIA_BYTES };
+}
+function cleanVaultPhone(v) {
+  return cleanText(v, 32).replace(/[^\d+*#\s\-()]/g, '').trim();
+}
+function validVaultPhone(v) {
+  const digits = String(v || '').replace(/\D/g, '');
+  return digits.length >= 3 && digits.length <= 20;
+}
+function vaultContactKey(name, phone) {
+  return String(name || '').trim().toLowerCase() + '|' +
+    String(phone || '').replace(/\D/g, '');
+}
+function handleVaultList(req, res) {
+  const me = requireAuth(req, res); if (!me) return;
+  return sendJson(res, 200, { ok: true,
+    contacts: myVaultContacts(me).map(vaultContactView),
+    media: myVaultMedia(me).map(vaultMediaView), usage: vaultUsage(me) });
+}
+function handleVaultContacts(req, res, url) {
+  const me = requireAuth(req, res); if (!me) return;
+  const q = cleanText(url.searchParams.get('q'), 100).toLowerCase();
+  const list = myVaultContacts(me).filter(c => !q ||
+    c.name.toLowerCase().includes(q) || c.phone.replace(/\D/g, '').includes(q.replace(/\D/g, '') || q));
+  return sendJson(res, 200, { ok: true, contacts: list.map(vaultContactView) });
+}
+async function handleVaultAddContact(req, res) {
+  const me = requireAuth(req, res); if (!me) return;
+  const body = await readJsonBody(req);
+  const name = cleanText(body.name, 120);
+  const phone = cleanVaultPhone(body.phone);
+  if (!name) return fail(res, 400, 'اكتب اسم صاحب الرقم');
+  if (!validVaultPhone(phone)) return fail(res, 400, 'اكتب رقم جوال صحيح');
+  const mine = myVaultContacts(me);
+  if (mine.length >= MAX_VAULT_CONTACTS)
+    return fail(res, 413, 'مستودع الأرقام مليان (الحد ' + MAX_VAULT_CONTACTS + ' رقم)');
+  const dup = mine.find(c => vaultContactKey(c.name, c.phone) === vaultContactKey(name, phone));
+  if (dup) return sendJson(res, 200, { ok: true, contact: vaultContactView(dup), duplicate: true });
+  const contact = { id: newId('vc'), ownerId: me.id, name, phone,
+    createdAt: nowIso(), updatedAt: nowIso() };
+  db.vaultContacts[contact.id] = contact;
+  saveDb();
+  return sendJson(res, 201, { ok: true, contact: vaultContactView(contact) });
+}
+async function handleVaultImportContacts(req, res) {
+  const me = requireAuth(req, res); if (!me) return;
+  const body = await readJsonBody(req, 2 * 1024 * 1024);
+  const incoming = Array.isArray(body.contacts) ? body.contacts : [];
+  if (!incoming.length) return fail(res, 400, 'ما وصلت أرقام للاستيراد');
+  if (incoming.length > 2000) return fail(res, 413, 'أرسل الأرقام على دفعات أصغر');
+  const mine = myVaultContacts(me);
+  const seen = new Set(mine.map(c => vaultContactKey(c.name, c.phone)));
+  let added = 0, skipped = 0;
+  for (const item of incoming) {
+    if (!item || typeof item !== 'object') { skipped++; continue; }
+    const name = cleanText(item.name, 120);
+    const phone = cleanVaultPhone(item.phone);
+    if (!name || !validVaultPhone(phone)) { skipped++; continue; }
+    const key = vaultContactKey(name, phone);
+    if (seen.has(key)) { skipped++; continue; }
+    if (mine.length + added >= MAX_VAULT_CONTACTS) { skipped++; continue; }
+    const contact = { id: newId('vc'), ownerId: me.id, name, phone,
+      createdAt: nowIso(), updatedAt: nowIso() };
+    db.vaultContacts[contact.id] = contact;
+    seen.add(key); added++;
+  }
+  if (added) saveDb();
+  return sendJson(res, 200, { ok: true, added, skipped,
+    total: myVaultContacts(me).length });
+}
+async function handleVaultUpdateContact(req, res, contactId) {
+  const me = requireAuth(req, res); if (!me) return;
+  const contact = db.vaultContacts[contactId];
+  if (!contact || contact.ownerId !== me.id)
+    return fail(res, 404, 'الرقم غير موجود في مستودعك');
+  const body = await readJsonBody(req);
+  const name = cleanText(body.name, 120);
+  const phone = cleanVaultPhone(body.phone);
+  if (!name) return fail(res, 400, 'اكتب اسم صاحب الرقم');
+  if (!validVaultPhone(phone)) return fail(res, 400, 'اكتب رقم جوال صحيح');
+  contact.name = name; contact.phone = phone; contact.updatedAt = nowIso();
+  saveDb();
+  return sendJson(res, 200, { ok: true, contact: vaultContactView(contact) });
+}
+function handleVaultDeleteContact(req, res, contactId) {
+  const me = requireAuth(req, res); if (!me) return;
+  const contact = db.vaultContacts[contactId];
+  if (!contact || contact.ownerId !== me.id)
+    return fail(res, 404, 'الرقم غير موجود في مستودعك');
+  delete db.vaultContacts[contactId];
+  saveDb();
+  return sendJson(res, 200, { ok: true, deletedId: contactId });
+}
+function handleVaultExport(req, res) {
+  const me = requireAuth(req, res); if (!me) return;
+  // تصدير قابل للاستعادة: الأرقام كاملة، والوسائط ببياناتها (الملفات تنزّل واحداً واحداً)
+  return sendJson(res, 200, { ok: true, app: 'No Name', kind: 'vault-export',
+    exportedAt: nowIso(),
+    contacts: myVaultContacts(me).map(c => ({ name: c.name, phone: c.phone })),
+    media: myVaultMedia(me).map(m => ({ type: m.type, title: m.title,
+      fileName: m.originalName || m.title, size: m.size, createdAt: m.createdAt })) });
+}
+function handleVaultUploadMedia(req, res, url) {
+  const me = requireAuth(req, res);
+  if (!me) { req.resume(); return; }
+  const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const isPhoto = contentType.startsWith('image/');
+  const isVideo = contentType.startsWith('video/');
+  if (!isPhoto && !isVideo) {
+    req.resume();
+    return fail(res, 415, 'المستودع يقبل صورة أو فيديو بس');
+  }
+  const maxBytes = isPhoto ? 8 * 1024 * 1024 : MAX_VIDEO_BYTES;
+  const usage = vaultUsage(me);
+  if (usage.mediaItems >= MAX_VAULT_MEDIA_ITEMS) {
+    req.resume();
+    return fail(res, 413, 'مستودع الصور والفيديوهات مليان (الحد ' + MAX_VAULT_MEDIA_ITEMS + ' ملف)');
+  }
+  const declared = parseInt(req.headers['content-length'] || '0', 10);
+  if (declared > maxBytes) {
+    req.resume();
+    return fail(res, 413, isPhoto ? 'الصورة أكبر من 8MB' : 'الفيديو أكبر من 20MB');
+  }
+  if (declared > 0 && usage.mediaBytes + declared > MAX_VAULT_MEDIA_BYTES) {
+    req.resume();
+    return fail(res, 413, 'سعة المستودع خلصت، احذف شيئاً قديماً أولاً');
+  }
+  const fileNameHeader = decodeHeaderValue(req.headers['x-file-name'] || url.searchParams.get('fileName') || '');
+  let ext = path.extname(path.basename(fileNameHeader)).toLowerCase();
+  const IMAGE_EXTS = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
+  const allowedExts = isPhoto ? IMAGE_EXTS : VIDEO_EXTS;
+  if (ext && !allowedExts[ext]) { req.resume(); return fail(res, 415, isPhoto ? 'صيغة الصورة غير مدعومة' : 'صيغة الفيديو غير مدعومة'); }
+  if (!ext) ext = Object.keys(allowedExts).find(e => allowedExts[e] === contentType) || (isPhoto ? '.jpg' : '.mp4');
+  const title = cleanText(
+    decodeHeaderValue(req.headers['x-vault-title'] || '') ||
+    path.basename(fileNameHeader, ext) || (isPhoto ? 'صورة' : 'فيديو'), 200);
+  const mediaId = newId('vm');
+  const storedName = 'vault-' + mediaId + ext;
+  const filePath = path.join(UPLOADS_DIR, storedName);
+  const out = fs.createWriteStream(filePath);
+  let size = 0;
+  let rejected = false;
+  req.on('data', chunk => {
+    if (rejected) return;
+    size += chunk.length;
+    if (size > maxBytes || usage.mediaBytes + size > MAX_VAULT_MEDIA_BYTES) {
+      rejected = true;
+      out.destroy();
+      fs.unlink(filePath, () => {});
+      fail(res, 413, size > maxBytes
+        ? (isPhoto ? 'الصورة أكبر من 8MB' : 'الفيديو أكبر من 20MB')
+        : 'سعة المستودع خلصت، احذف شيئاً قديماً أولاً');
+      req.resume();
+      return;
+    }
+    if (!out.write(chunk)) { req.pause(); out.once('drain', () => req.resume()); }
+  });
+  req.on('end', () => {
+    if (rejected) return;
+    out.end(() => {
+      if (size === 0) {
+        fs.unlink(filePath, () => {});
+        return fail(res, 400, 'الملف فاضي');
+      }
+      const media = { id: mediaId, ownerId: me.id, type: isPhoto ? 'photo' : 'video',
+        title, originalName: path.basename(fileNameHeader) || (title + ext),
+        fileName: storedName, contentType: allowedExts[ext] || contentType,
+        size, createdAt: nowIso() };
+      db.vaultMedia[media.id] = media;
+      try { saveDb(); } catch (e) {
+        delete db.vaultMedia[media.id];
+        fs.unlink(filePath, () => {});
+        return fail(res, 500, 'ما قدرنا نحفظ الملف في المستودع، حاول مرة ثانية');
+      }
+      return sendJson(res, 201, { ok: true, media: vaultMediaView(media), usage: vaultUsage(me) });
+    });
+  });
+  req.on('error', () => {
+    out.destroy();
+    fs.unlink(filePath, () => {});
+    if (!res.headersSent) fail(res, 400, 'انقطع الرفع، حاول مرة ثانية');
+  });
+  out.on('error', () => {
+    if (!res.headersSent) fail(res, 500, 'ما قدرنا نحفظ الملف في المستودع، حاول مرة ثانية');
+  });
+}
+function handleVaultMediaFile(req, res, mediaId) {
+  const me = requireAuth(req, res); if (!me) return;
+  const media = db.vaultMedia[mediaId];
+  if (!media || media.ownerId !== me.id)
+    return fail(res, 404, 'الملف غير موجود في مستودعك');
+  const filePath = path.join(UPLOADS_DIR, path.basename(media.fileName || ''));
+  let stat;
+  try { stat = fs.statSync(filePath); } catch (_) { return fail(res, 404, 'ملف المستودع غير موجود'); }
+  const total = stat.size;
+  const headers = { 'Content-Type': media.contentType || 'application/octet-stream',
+    'Accept-Ranges': 'bytes', 'Content-Disposition': 'inline',
+    'Cache-Control': 'private, no-store', ...CORS_HEADERS };
+  const range = req.headers.range;
+  const match = range && /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+  if (match && (match[1] !== '' || match[2] !== '')) {
+    let start, end;
+    if (match[1] === '') {
+      const suffix = parseInt(match[2], 10);
+      start = Math.max(total - suffix, 0); end = total - 1;
+    } else {
+      start = parseInt(match[1], 10);
+      end = match[2] === '' ? total - 1 : Math.min(parseInt(match[2], 10), total - 1);
+    }
+    if (start > end || start >= total) {
+      res.writeHead(416, { 'Content-Range': 'bytes */' + total, ...CORS_HEADERS });
+      return res.end();
+    }
+    res.writeHead(206, { ...headers,
+      'Content-Range': 'bytes ' + start + '-' + end + '/' + total,
+      'Content-Length': end - start + 1 });
+    if (req.method === 'HEAD') return res.end();
+    return fs.createReadStream(filePath, { start, end }).pipe(res);
+  }
+  res.writeHead(200, { ...headers, 'Content-Length': total });
+  if (req.method === 'HEAD') return res.end();
+  return fs.createReadStream(filePath).pipe(res);
+}
+function handleVaultDeleteMedia(req, res, mediaId) {
+  const me = requireAuth(req, res); if (!me) return;
+  const media = db.vaultMedia[mediaId];
+  if (!media || media.ownerId !== me.id)
+    return fail(res, 404, 'الملف غير موجود في مستودعك');
+  delete db.vaultMedia[mediaId];
+  saveDb();
+  fs.unlink(path.join(UPLOADS_DIR, path.basename(media.fileName || '')), () => {});
+  return sendJson(res, 200, { ok: true, deletedId: mediaId });
+}
+
 // ---------- حالات 24 ساعة (قصص) ----------
 const STORY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_STORY_PHOTO_BYTES = 8 * 1024 * 1024;
@@ -2036,7 +2301,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'OPTIONS') return sendJson(res, 200, { ok: true });
     if (method === 'GET' && (p === '/' || p === '/api/health')) {
       return sendJson(res, 200, {
-        ok: true, status: 'ok', name: 'No Name server', version: 16,
+        ok: true, status: 'ok', name: 'No Name server', version: 17,
         time: nowIso(), smtp: smtpReady ? 'مضبوط' : 'وضع تطوير (بدون إرسال بريد)'
       });
     }
@@ -2181,6 +2446,33 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'DELETE' && seg.length === 3 && seg[0] === 'api' && seg[1] === 'stories') {
       return handleDeleteStory(req, res, seg[2]);
+    }
+
+
+    // المستودع الخاص (أرقام + صور/فيديوهات صاحب الحساب فقط)
+    if (method === 'GET' && p === '/api/vault') return handleVaultList(req, res);
+    if (method === 'GET' && p === '/api/vault/contacts') return handleVaultContacts(req, res, url);
+    if (method === 'POST' && p === '/api/vault/contacts') return await handleVaultAddContact(req, res);
+    if (method === 'POST' && (p === '/api/vault/contacts/import' || p === '/api/vault/import')) {
+      return await handleVaultImportContacts(req, res);
+    }
+    if ((method === 'PUT' || method === 'POST') && seg.length === 4 &&
+        seg[0] === 'api' && seg[1] === 'vault' && seg[2] === 'contacts') {
+      return await handleVaultUpdateContact(req, res, seg[3]);
+    }
+    if (method === 'DELETE' && seg.length === 4 &&
+        seg[0] === 'api' && seg[1] === 'vault' && seg[2] === 'contacts') {
+      return handleVaultDeleteContact(req, res, seg[3]);
+    }
+    if (method === 'GET' && p === '/api/vault/export') return handleVaultExport(req, res);
+    if (method === 'POST' && p === '/api/vault/media') return handleVaultUploadMedia(req, res, url);
+    if ((method === 'GET' || method === 'HEAD') && seg.length === 5 &&
+        seg[0] === 'api' && seg[1] === 'vault' && seg[2] === 'media' && seg[4] === 'file') {
+      return handleVaultMediaFile(req, res, seg[3]);
+    }
+    if (method === 'DELETE' && seg.length === 4 &&
+        seg[0] === 'api' && seg[1] === 'vault' && seg[2] === 'media') {
+      return handleVaultDeleteMedia(req, res, seg[3]);
     }
 
     // رسائل خاصة
